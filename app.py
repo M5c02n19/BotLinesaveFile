@@ -3,17 +3,13 @@ from linebot import LineBotApi, WebhookHandler
 from linebot.models import MessageEvent, ImageMessage, FileMessage, TextMessage
 import os
 from datetime import datetime
-import os
 
-if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 5000))
-    app.run(host="0.0.0.0", port=port)
-    
+# ✅ สร้าง app ก่อนทุกอย่าง
 app = Flask(__name__)
 
-# 🔴 ใส่ค่าของคุณ
-CHANNEL_ACCESS_TOKEN = 'LAYhPqMIALCv9P3AhJeTNDM5Yn4sSNyXcg8PSeNOyjOSavDtqfJv7tjcYig6vUpfu5jzpGe2OXOgOaFGTk3ubv9jZbtQdWnLSmxuwSsGUSyD1fI+IeOBV+dCUvetUvC/t2WNBPYcYIBiBi6sh9eINQdB04t89/1O/w1cDnyilFU=' 
-CHANNEL_SECRET = 'b3d1345df8ca47e4cfcbb865518e402b'
+# ✅ อ่านจาก Environment Variables (ปลอดภัยกว่า hardcode)
+CHANNEL_ACCESS_TOKEN = os.environ.get('CHANNEL_ACCESS_TOKEN', '')
+CHANNEL_SECRET = os.environ.get('CHANNEL_SECRET', '')
 
 line_bot_api = LineBotApi(CHANNEL_ACCESS_TOKEN)
 handler = WebhookHandler(CHANNEL_SECRET)
@@ -67,14 +63,16 @@ def callback():
     try:
         signature = request.headers.get('X-Line-Signature', '')
         body = request.get_data(as_text=True)
-
         handler.handle(body, signature)
-
     except Exception as e:
         print("ERROR:", e)
-        return 'OK'
-
     return 'OK'
+
+
+# 🏠 health check (Render ใช้ตรวจสอบว่า service ทำงานอยู่)
+@app.route("/", methods=['GET'])
+def health_check():
+    return 'LINE Bot is running!', 200
 
 
 # 📎 รับไฟล์ (รองรับทุกประเภท)
@@ -126,7 +124,7 @@ def handle_file(event):
         print("[DOWNLOAD ERROR]", e)
 
 
-# 💬 รับข้อความ (เก็บ log + กัน bot หลุด)
+# 💬 รับข้อความ
 @handler.add(MessageEvent, message=TextMessage)
 def handle_text(event):
     try:
@@ -152,5 +150,7 @@ def handle_text(event):
         print("[TEXT ERROR]", e)
 
 
+# ✅ มีแค่อันเดียว อยู่ท้ายสุด
 if __name__ == "__main__":
-    app.run(port=5000)
+    port = int(os.environ.get("PORT", 5000))
+    app.run(host="0.0.0.0", port=port)
