@@ -1,156 +1,96 @@
-from flask import Flask, request
-from linebot import LineBotApi, WebhookHandler
-from linebot.models import MessageEvent, ImageMessage, FileMessage, TextMessage
 import os
 from datetime import datetime
 
-# ✅ สร้าง app ก่อนทุกอย่าง
-app = Flask(__name__)
+from googleapiclient.discovery import build
+from google.oauth2 import service_account
+from googleapiclient.http import MediaFileUpload
 
-# ✅ อ่านจาก Environment Variables (ปลอดภัยกว่า hardcode)
-CHANNEL_ACCESS_TOKEN = os.environ.get('CHANNEL_ACCESS_TOKEN', '')
-CHANNEL_SECRET = os.environ.get('CHANNEL_SECRET', '')
+# 🔐 config
+SCOPES = ['https://www.googleapis.com/auth/drive']
+SERVICE_ACCOUNT_FILE = 'credentials.json'   # ไฟล์ที่โหลดจาก Google Cloud
 
-line_bot_api = LineBotApi(CHANNEL_ACCESS_TOKEN)
-handler = WebhookHandler(CHANNEL_SECRET)
-
-BASE_PATH = "files"
-os.makedirs(BASE_PATH, exist_ok=True)
+# 📂 root folder (สร้างใน Drive แล้ว share ให้ service account)
+ROOT_FOLDER_ID = 'PUT_YOUR_FOLDER_ID_HERE'
 
 
-# 🧹 clean ชื่อ (กัน error path)
-def clean_name(name):
-    return "".join(c for c in name if c.isalnum() or c in " _-")
+# 🔧 สร้าง service
+def get_drive_service():
+    creds = service_account.Credentials.from_service_account_file(
+        SERVICE_ACCOUNT_FILE,
+        scopes=SCOPES
+    )
+    return build('drive', 'v3', credentials=creds)
 
 
-# 📌 เขียน log แยก group
-def write_group_log(group_folder, text):
-    log_path = os.path.join(group_folder, "log.txt")
-    with open(log_path, "a", encoding="utf-8") as f:
-        f.write(text + "\n")
+# 📁 หา folder (ถ้ามีแล้ว)
+def find_folder(service, name, parent_id):
+    query = f"name='{name}' and mimeType='application/vnd.google-apps.folder' and '{parent_id}' in parents and trashed=false"
+    results = service.files().list(q=query, fields="files(id, name)").execute()
+    files = results.get('files', [])
+
+    if files:
+        return files[0]['id']
+    return None
 
 
-# 👤 ดึงชื่อผู้ใช้
-def get_user_name(user_id, group_id=None):
-    try:
-        if group_id:
-            profile = line_bot_api.get_group_member_profile(group_id, user_id)
-        else:
-            profile = line_bot_api.get_profile(user_id)
-
-        if not profile.display_name:
-            return profile.user_id
-
-        return profile.display_name
-
-    except Exception as e:
-        print("Get name error:", e)
-        return "Unknown"
+# 📁 สร้าง folder
+def create_folder(service, name, parent_id):
+    file_metadata = {
+        'name': name,
+        'mimeType': 'application/vnd.google-apps.folder',
+        'parents': [parent_id]
+    }
+    folder = service.files().create(body=file_metadata, fields='id').execute()
+    return folder.get('id')
 
 
-# 👥 ดึงชื่อกลุ่ม
-def get_group_name(group_id):
-    try:
-        summary = line_bot_api.get_group_summary(group_id)
-        return clean_name(summary.group_name)
-    except:
-        return clean_name(group_id if group_id else "private")
+# 📂 หา หรือ สร้าง folder
+def get_or_create_folder(service, name, parent_id):
+    folder_id = find_folder(service, name, parent_id)
+    if folder_id:
+        return folder_id
+    return create_folder(service, name, parent_id)
 
 
-# 🔁 webhook
-@app.route("/callback", methods=['POST'])
-def callback():
-    try:
-        signature = request.headers.get('X-Line-Signature', '')
-        body = request.get_data(as_text=True)
-        handler.handle(body, signature)
-    except Exception as e:
-        print("ERROR:", e)
-    return 'OK'
+# ☁️ upload file (หลัก)
+def upload_file_to_drive(file_path, group_name):
+    service = get_drive_service()
+
+    # 📅 วันที่
+    date_str = datetime.now().strftime("%Y-%m-%d")
+
+    # 📂 สร้าง folder group
+    group_folder_id = get_or_create_folder(service, group_name, ROOT_FOLDER_ID)
+
+    # 📂 สร้าง folder date
+    date_folder_id = get_or_create_folder(service, date_str, group_folder_id)
+
+    # 📄 file name
+    file_name = os.path.basename(file_path)
+
+    # 📤 upload
+    file_metadata = {
+        'name': file_name,
+        'parents': [date_folder_id]
+    }
+
+    media = MediaFileUpload(file_path, resumable=True)
+
+    file = service.files().create(
+        body=file_metadata,
+        media_body=media,
+        fields='id'
+    ).execute()
+
+    print("✅ Upload success:", file.get('id'))
 
 
-# 🏠 health check (Render ใช้ตรวจสอบว่า service ทำงานอยู่)
-@app.route("/", methods=['GET'])
-def health_check():
-    return 'LINE Bot is running!', 200
-
-
-# 📎 รับไฟล์ (รองรับทุกประเภท)
-@handler.add(MessageEvent, message=(ImageMessage, FileMessage))
-def handle_file(event):
-    try:
-        message_id = event.message.id
-        user_id = event.source.user_id
-        group_id = getattr(event.source, 'group_id', None)
-
-        user_name = get_user_name(user_id, group_id)
-        group_name = get_group_name(group_id)
-
-        now = datetime.now()
-        date_str = now.strftime("%Y-%m-%d")
-        time_str = now.strftime("%H-%M-%S")
-
-        # 📂 สร้าง folder
-        group_folder = os.path.join(BASE_PATH, group_name)
-        os.makedirs(group_folder, exist_ok=True)
-
-        date_folder = os.path.join(group_folder, date_str)
-        os.makedirs(date_folder, exist_ok=True)
-
-        content = line_bot_api.get_message_content(message_id)
-
-        # 🔥 ตรวจประเภทไฟล์
-        if isinstance(event.message, ImageMessage):
-            ext = ".jpg"
-        elif isinstance(event.message, FileMessage):
-            ext = os.path.splitext(event.message.file_name)[1]
-            if ext == "":
-                ext = ".dat"
-        else:
-            ext = ".bin"
-
-        file_path = os.path.join(date_folder, f"{time_str}_{message_id}{ext}")
-
-        # 💾 บันทึกไฟล์
-        with open(file_path, 'wb') as f:
-            for chunk in content.iter_content():
-                f.write(chunk)
-
-        log_msg = f"[FILE] {date_str} {time_str} | {user_name} | {file_path}"
-        print(log_msg)
-        write_group_log(group_folder, log_msg)
-
-    except Exception as e:
-        print("[DOWNLOAD ERROR]", e)
-
-
-# 💬 รับข้อความ
-@handler.add(MessageEvent, message=TextMessage)
-def handle_text(event):
-    try:
-        text = event.message.text
-        user_id = event.source.user_id
-        group_id = getattr(event.source, 'group_id', None)
-
-        user_name = get_user_name(user_id, group_id)
-        group_name = get_group_name(group_id)
-
-        now = datetime.now()
-        date_str = now.strftime("%Y-%m-%d")
-        time_str = now.strftime("%H:%M:%S")
-
-        group_folder = os.path.join(BASE_PATH, group_name)
-        os.makedirs(group_folder, exist_ok=True)
-
-        log_msg = f"[TEXT] {date_str} {time_str} | {user_name} | {text}"
-        print(log_msg)
-        write_group_log(group_folder, log_msg)
-
-    except Exception as e:
-        print("[TEXT ERROR]", e)
-
-
-# ✅ มีแค่อันเดียว อยู่ท้ายสุด
+# 🧪 ทดสอบ
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 5000))
-    app.run(host="0.0.0.0", port=port)
+    # 🔥 ใส่ path ไฟล์ที่ต้องการ upload
+    test_file = "test.jpg"
+
+    # 🔥 ใส่ชื่อ group
+    group_name = "TestGroup"
+
+    upload_file_to_drive(test_file, group_name)
